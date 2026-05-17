@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>根固工打設管理＋写真管理＋印刷</title>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/piexifjs"></script>
+
+<style>
+  body {
+    font-family: sans-serif;
+    padding: 10px;
+    font-size: 30px;
+  }
+
+  .header-area {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    height: 140px;
+    padding: 10px;
+  }
+
+  .header-time {
+    font-size: 70px;
+    font-weight: bold;
+  }
+
+  .header-title {
+    font-size: 70px;
+    font-weight: bold;
+  }
+
+  .frame-box {
+    width: 100%;
+    border: 3px solid #ccc;
+    padding: 15px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+  }
+
+  .yellow { background: #fff3b0; }
+  .red { background: #ffb0b0; }
+  .blink { animation: blink 1s infinite; }
+
+  @keyframes blink {
+    0%   { background-color: #ffb0b0; }
+    50%  { background-color: #ffffff; }
+    100% { background-color: #ffb0b0; }
+  }
+
+  .top-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .frame-label {
+    font-size: 40px;
+    font-weight: bold;
+  }
+
+  .joint-time {
+    font-size: 60px;
+    font-weight: bold;
+  }
+
+  .btn-row {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 10px;
+  }
+
+  .btn-row button {
+    width: 22%;
+    height: 90px;
+    font-size: 30px;
+    border-radius: 10px;
+    color: #fff;
+    white-space: normal;
+    line-height: 1.2;
+  }
+
+  .btn-start { background: #007bff; }
+  .btn-move  { background: #ff8c00; }
+  .btn-joint { background: #8000ff; }
+  .btn-end   { background: #ff0000; }
+
+  .btn-done { background: #888 !important; }
+
+  .photo-row {
+    margin-top: 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .thumb-wrap {
+    position: relative;
+    display: inline-block;
+    text-align: center;
+  }
+
+  .thumb {
+    width: 80px;
+    height: 80px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 2px solid #666;
+    display: block;
+    margin: 0 auto;
+  }
+
+  .delete-btn {
+    position: absolute;
+    top: -10px;
+    right: -10px;
+    background: #ff3333;
+    color: white;
+    border: none;
+    border-radius: 50%;
+    width: 28px;
+    height: 28px;
+    font-size: 18px;
+    cursor: pointer;
+    line-height: 1;
+  }
+
+  .comment-btn {
+    display: block;
+    font-size: 20px;
+    margin-top: 2px;
+    text-align: center;
+    color: #333;
+    background: none;
+    border: none;
+    cursor: pointer;
+  }
+
+  #bottom-area {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 20px;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  #saveBtn, #resetBtn, #printBtn {
+    flex: 1;
+    height: 90px;
+    font-size: 36px;
+  }
+
+  .count-btn {
+    height: 70px;
+    font-size: 30px;
+    padding: 0 10px;
+  }
+
+  input[type="file"] {
+    display: none;
+  }
+</style>
+</head>
+
+<body>
+
+<div class="header-area">
+  <div class="header-time" id="nowTime"></div>
+  <div class="header-title">根固工打設管理</div>
+</div>
+
+<div id="frames"></div>
+
+<div id="bottom-area">
+  <button id="saveBtn" onclick="saveAll()">保存</button>
+  <button id="printBtn" onclick="printReport()">印刷</button>
+  <button id="resetBtn" onclick="resetAll()">リセット</button>
+  <button class="count-btn" onclick="setFrameCount(20)">20件</button>
+  <button class="count-btn" onclick="setFrameCount(40)">40件</button>
+</div>
+
+<input type="file" id="photoInput" accept="image/*" capture="environment">
+<script>
+let frameCount = 20;
+let frames = {};
+
+// LocalStorage 読み込み
+function loadData() {
+  const saved = localStorage.getItem("formworkData");
+  frames = saved ? JSON.parse(saved) : {};
+}
+
+// LocalStorage 保存
+function saveData() {
+  localStorage.setItem("formworkData", JSON.stringify(frames));
+}
+
+// フレーム初期化
+function initFramesIfNeeded(count) {
+  for (let i = 1; i <= count; i++) {
+    if (!frames[i]) {
+      frames[i] = {
+        start: null,
+        move: null,
+        joint: null,
+        end: null,
+        alerted60: false,
+        alerted100: false
+      };
+    }
+  }
+}
+
+/* IndexedDB（写真＋コメント） */
+let db;
+const DB_NAME = "FormworkPhotoDB";
+const DB_VERSION = 1;
+const STORE_NAME = "photos";
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        const store = db.createObjectStore(STORE_NAME, { keyPath: "id", autoIncrement: true });
+        store.createIndex("frameId", "frameId", { unique: false });
+      }
+    };
+    req.onsuccess = (e) => { db = e.target.result; resolve(); };
+    req.onerror = (e) => reject(e);
+  });
+}
+
+function addPhoto(frameId, dataUrl) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const rec = { frameId, dataUrl, comment: "", createdAt: new Date().toISOString() };
+    const req = store.add(rec);
+    req.onsuccess = () => resolve();
+    req.onerror = (e) => reject(e);
+  });
+}
+
+function getPhotosByFrame(frameId) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const store = tx.objectStore(STORE_NAME);
+    const idx = store.index("frameId");
+    const req = idx.getAll(IDBKeyRange.only(frameId));
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = (e) => reject(e);
+  });
+}
+
+function updatePhotoComment(id, comment) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const getReq = store.get(id);
+    getReq.onsuccess = () => {
+      const rec = getReq.result;
+      if (!rec) { resolve(); return; }
+      rec.comment = comment;
+      const putReq = store.put(rec);
+      putReq.onsuccess = () => resolve();
+      putReq.onerror = (e) => reject(e);
+    };
+    getReq.onerror = (e) => reject(e);
+  });
+}
+
+function deletePhoto(id) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.delete(id);
+    req.onsuccess = () => resolve();
+    req.onerror = (e) => reject(e);
+  });
+}
+
+function deleteAllPhotos() {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.clear();
+    req.onsuccess = () => resolve();
+    req.onerror = (e) => reject(e);
+  });
+}
+
+const alarm = new Audio("https://actions.google.com/sounds/v1/alarms/beep_short.ogg");
+
+window.onload = async () => {
+  loadData();
+  initFramesIfNeeded(frameCount);
+  await openDB();
+  renderFrames();
+  setInterval(updateNowTime, 1000);
+  setInterval(updateStatus, 1000);
+};
+
+function updateNowTime() {
+  document.getElementById("nowTime").textContent =
+    new Date().toLocaleTimeString("ja-JP");
+}
+
+function setFrameCount(n) {
+  frameCount = n;
+  initFramesIfNeeded(frameCount);
+  renderFrames();
+  saveData();
+}
+
+async function resetAll() {
+  if (!confirm("本当にリセットしますか？\n全データと写真が削除されます。")) return;
+  frames = {};
+  initFramesIfNeeded(frameCount);
+  await deleteAllPhotos();
+  renderFrames();
+  saveData();
+}
+/* 写真表示＋削除＋コメント編集 */
+async function loadAndRenderPhotos(frameId) {
+  const row = document.getElementById(`photo-row-${frameId}`);
+  if (!row) return;
+
+  const addBtn = row.querySelector("button");
+  row.innerHTML = "";
+  row.appendChild(addBtn);
+
+  const photos = await getPhotosByFrame(frameId);
+  photos.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+
+  for (const p of photos) {
+    const wrap = document.createElement("div");
+    wrap.className = "thumb-wrap";
+
+    const img = document.createElement("img");
+    img.src = p.dataUrl;
+    img.className = "thumb";
+    img.title = p.createdAt;
+    img.addEventListener("click", () => {
+      const w = window.open();
+      w.document.write(`<img src="${p.dataUrl}" style="width:100%">`);
+    });
+
+    const del = document.createElement("button");
+    del.className = "delete-btn";
+    del.textContent = "×";
+    del.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (!confirm("この写真を削除しますか？")) return;
+      await deletePhoto(p.id);
+      await loadAndRenderPhotos(frameId);
+    });
+
+    const cbtn = document.createElement("button");
+    cbtn.className = "comment-btn";
+    cbtn.textContent = p.comment ? `✏️ ${p.comment}` : "✏️ コメント";
+    cbtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const newComment = prompt("コメントを入力してください：", p.comment || "");
+      if (newComment === null) return;
+      await updatePhotoComment(p.id, newComment);
+      await loadAndRenderPhotos(frameId);
+    });
+
+    wrap.appendChild(img);
+    wrap.appendChild(del);
+    wrap.appendChild(cbtn);
+    row.appendChild(wrap);
+  }
+}
+
+/* 打設ボタン */
+function record(id, type) {
+  const current = frames[id][type];
+  if (current) {
+    if (!confirm("すでに入力済みです。上書きしますか？")) return;
+  }
+  frames[id][type] = new Date();
+  updateAllButtonLabels(id);
+  saveData();
+}
+
+function updateAllButtonLabels(id) {
+  const t = frames[id];
+  const fmt = (d) => (d ? new Date(d).toLocaleTimeString("ja-JP") : "—");
+  const map = { start: "開始", move: "移動", joint: "打継", end: "終了" };
+
+  for (const key of ["start", "move", "joint", "end"]) {
+    const btn = document.getElementById(`btn-${id}-${key}`);
+    if (!btn) continue;
+    btn.innerHTML = `${map[key]}<br>${fmt(t[key])}`;
+    if (t[key]) btn.classList.add("btn-done");
+    else btn.classList.remove("btn-done");
+  }
+}
+
+/* 長押し編集 */
+let pressTimer;
+
+function addLongPress(button, id, type) {
+  button.addEventListener("touchstart", () => {
+    pressTimer = setTimeout(() => openEditDialog(id, type), 600);
+  });
+  button.addEventListener("touchend", () => clearTimeout(pressTimer));
+
+  button.addEventListener("mousedown", () => {
+    pressTimer = setTimeout(() => openEditDialog(id, type), 600);
+  });
+  button.addEventListener("mouseup", () => clearTimeout(pressTimer));
+}
+
+function openEditDialog(id, type) {
+  const current = frames[id][type];
+  const currentStr = current ? new Date(current).toLocaleTimeString("ja-JP") : "—";
+
+  const newTime = prompt(
+    `【${id}番：${type}】\n現在：${currentStr}\n\n修正する時刻を HH:MM で入力（空欄で削除）`
+  );
+
+  if (newTime === null) return;
+
+  if (newTime === "") {
+    frames[id][type] = null;
+  } else {
+    const [h, m] = newTime.split(":");
+    const d = new Date();
+    d.setHours(h);
+    d.setMinutes(m);
+    d.setSeconds(0);
+    frames[id][type] = d;
+  }
+
+  updateAllButtonLabels(id);
+  saveData();
+}
+
+/* 打継時間・色・アラーム */
+function updateStatus() {
+  const now = new Date();
+
+  for (let i = 1; i <= frameCount; i++) {
+    const box = document.getElementById(`frame-${i}`);
+    if (!box) continue;
+
+    const data = frames[i];
+    const move = data.move;
+    const joint = data.joint;
+
+    box.classList.remove("yellow", "red", "blink");
+
+    const jointLabel = document.getElementById(`joint-${i}`);
+
+    if (move) {
+      let diffMin;
+      if (joint) {
+        diffMin = (new Date(joint) - new Date(move)) / 60000;
+      } else {
+        diffMin = (now - new Date(move)) / 60000;
+      }
+
+      const m = Math.floor(diffMin);
+      jointLabel.textContent = `打継：${m}分`;
+
+      if (!joint) {
+        if (diffMin > 120) {
+          box.classList.add("blink");
+          alarm.play();
+        } else if (diffMin > 100) {
+          box.classList.add("red");
+          if (!data.alerted100) {
+            alarm.play();
+            data.alerted100 = true;
+          }
+        } else if (diffMin > 60) {
+          box.classList.add("yellow");
+          if (!data.alerted60) {
+            alarm.play();
+            data.alerted60 = true;
+          }
+        }
+      }
+    } else {
+      jointLabel.textContent = "打継：--分";
+    }
+  }
+}
+
+/* フレーム描画 */
+function renderFrames() {
+  const container = document.getElementById("frames");
+  container.innerHTML = "";
+
+  const labels = { start: "開始", move: "移動", joint: "打継", end: "終了" };
+  const classes = { start: "btn-start", move: "btn-move", joint: "btn-joint", end: "btn-end" };
+
+  for (let i = 1; i <= frameCount; i++) {
+    const box = document.createElement("div");
+    box.className = "frame-box";
+    box.id = `frame-${i}`;
+
+    const topRow = document.createElement("div");
+    topRow.className = "top-row";
+
+    const label = document.createElement("div");
+    label.className = "frame-label";
+    label.textContent = `[${i}] 型枠位置`;
+
+    const jointTime = document.createElement("div");
+    jointTime.className = "joint-time";
+    jointTime.id = `joint-${i}`;
+    jointTime.textContent = "打継：--分";
+
+    topRow.appendChild(label);
+    topRow.appendChild(jointTime);
+
+    const btnRow = document.createElement("div");
+    btnRow.className = "btn-row";
+
+    for (const key of ["start", "move", "joint", "end"]) {
+      const b = document.createElement("button");
+      b.id = `btn-${i}-${key}`;
+      b.className = classes[key];
+      b.innerHTML = `${labels[key]}<br>—`;
+      b.addEventListener("click", () => record(i, key));
+      addLongPress(b, i, key);
+      btnRow.appendChild(b);
+    }
+
+    const photoRow = document.createElement("div");
+    photoRow.className = "photo-row";
+    photoRow.id = `photo-row-${i}`;
+
+    const photoBtn = document.createElement("button");
+    photoBtn.textContent = "📷 写真追加";
+    photoBtn.addEventListener("click", () => openPhotoInput(i));
+    photoRow.appendChild(photoBtn);
+
+    box.appendChild(topRow);
+    box.appendChild(btnRow);
+    box.appendChild(photoRow);
+    container.appendChild(box);
+
+    updateAllButtonLabels(i);
+    loadAndRenderPhotos(i);
+  }
+}
+
+/* 写真追加 */
+let currentPhotoFrameId = null;
+
+function openPhotoInput(frameId) {
+  currentPhotoFrameId = frameId;
+  document.getElementById("photoInput").click();
+}
+
+document.getElementById("photoInput").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file || currentPhotoFrameId == null) return;
+
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = reader.result;
+    await addPhoto(currentPhotoFrameId, dataUrl);
+    await loadAndRenderPhotos(currentPhotoFrameId);
+    currentPhotoFrameId = null;
+    e.target.value = "";
+  };
+  reader.readAsDataURL(file);
+});
+
+/* 画像リサイズ（1280×960） */
+function resizeImageToJpeg(dataUrl, width = 1280, height = 960) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+
+      const ratio = Math.min(width / img.width, height / img.height);
+      const dw = img.width * ratio;
+      const dh = img.height * ratio;
+      const dx = (width - dw) / 2;
+      const dy = (height - dh) / 2;
+
+      ctx.drawImage(img, dx, dy, dw, dh);
+
+      resolve(canvas.toDataURL("image/jpeg", 0.9));
+    };
+    img.src = dataUrl;
+  });
+}
+
+/* Exif 付与 */
+function addExifToJpeg(dataUrl, comment, datetime) {
+  const zeroth = {};
+  const exif = {};
+
+  zeroth[piexif.ImageIFD.Make] = "Samsung";
+  zeroth[piexif.ImageIFD.Model] = "SC-56B";
+  zeroth[piexif.ImageIFD.Software] = "FormworkApp";
+
+  exif[piexif.ExifIFD.DateTimeOriginal] = datetime;
+  exif[piexif.ExifIFD.UserComment] = comment || "";
+
+  const exifObj = { "0th": zeroth, "Exif": exif };
+  const exifBytes = piexif.dump(exifObj);
+
+  return piexif.insert(exifBytes, dataUrl);
+}
+
+/* dataURL → Uint8Array */
+function dataURLToUint8Array(dataURL) {
+  const base64 = dataURL.split(",")[1];
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+
+/* ZIP 保存（完全復旧版） */
+async function saveAll() {
+  const zip = new JSZip();
+
+  let csv = "位置,開始,移動,打継,終了,コメント一覧\n";
+  const fmt = (d) => (d ? new Date(d).toLocaleTimeString("ja-JP") : "");
+
+  for (let i = 1; i <= frameCount; i++) {
+    const t = frames[i];
+    const photos = await getPhotosByFrame(i);
+
+    const comments = photos.length
+      ? photos.map(p => p.comment || "").filter(x => x !== "").join(" / ")
+      : "写真なし";
+
+    csv += `${i},${fmt(t.start)},${fmt(t.move)},${fmt(t.joint)},${fmt(t.end)},${comments}\n`;
+  }
+
+  zip.file("log.csv", csv, { binary: false });
+
+  const photosFolder = zip.folder("photos");
+  const today = new Date().toISOString().slice(0, 10);
+
+  for (let i = 1; i <= frameCount; i++) {
+    const photos = await getPhotosByFrame(i);
+    if (!photos.length) continue;
+
+    for (const p of photos) {
+      const dt = new Date(p.createdAt);
+      const y = dt.getFullYear();
+      const m = String(dt.getMonth() + 1).padStart(2, "0");
+      const d = String(dt.getDate()).padStart(2, "0");
+      const hh = String(dt.getHours()).padStart(2, "0");
+      const mm = String(dt.getMinutes()).padStart(2, "0");
+      const ss = String(dt.getSeconds()).padStart(2, "0");
+
+      const name = `frame${String(i).padStart(2, "0")}_${y}${m}${d}-${hh}${mm}${ss}.jpg`;
+
+      const resized = await resizeImageToJpeg(p.dataUrl, 1280, 960);
+      const exifDataUrl = addExifToJpeg(resized, p.comment, `${y}:${m}:${d} ${hh}:${mm}:${ss}`);
+      const jpegBytes = dataURLToUint8Array(exifDataUrl);
+
+      photosFolder.file(name, jpegBytes, { binary: true });
+    }
+  }
+
+  const blob = await zip.generateAsync({ type: "blob" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${today}_formwork_data.zip`;
+  a.click();
+}
+
+
+/* 印刷レポート */
+async function printReport() {
+  let html = `
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <title>打設管理 印刷レポート</title>
+      <style>
+        body { font-family: sans-serif; font-size: 9pt; }
+        header {
+          position: fixed;
+          top: 0;
+          left: 0;
+          right: 0;
+          padding-bottom: 4px;
+          border-bottom: 1px solid #000;
+          text-align: center;
+        }
+        .title { font-size: 14pt; font-weight: bold; }
+        .date { font-size: 10pt; margin-top: 2px; }
+        .content { margin-top: 80px; }
+        .columns { display: flex; flex-direction: row; justify-content: space-between; }
+        .col { width: 48%; }
+        .frame-block {
+          border-bottom: 1px solid #ccc;
+          padding: 3px 0;
+          page-break-inside: avoid;
+          text-align: center;
+        }
+        .frame-title { font-weight: bold; font-size: 10pt; margin-bottom: 2px; }
+        .row {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: center;
+          gap: 6px;
+          font-size: 8pt;
+        }
+        .photos {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: center;
+          gap: 4px;
+          margin-top: 2px;
+        }
+        .photos img {
+          width: 55px;
+          height: 41px;
+          object-fit: cover;
+          border: 1px solid #666;
+        }
+        .comment { font-size: 7pt; text-align: center; }
+        .extra { font-size: 7pt; margin-top: 2px; }
+        @page {
+          size: A4 portrait;
+          margin-left: 2cm;
+          margin-right: 1cm;
+          margin-top: 1cm;
+          margin-bottom: 1cm;
+        }
+      </style>
+    </head>
+    <body>
+
+      <header>
+        <div class="title">根固工打設管理 印刷レポート</div>
+        <div class="date">日付：${new Date().toLocaleDateString("ja-JP")}</div>
+      </header>
+
+      <div class="content">
+        <div class="columns">
+          <div class="col" id="col-left">
+  `;
+
+  for (let i = 1; i <= 10 && i <= frameCount; i++) {
+    html += await buildFrameBlockHTML(i);
+  }
+
+  html += `
+          </div>
+          <div class="col" id="col-right">
+  `;
+
+  for (let i = 11; i <= 20 && i <= frameCount; i++) {
+    html += await buildFrameBlockHTML(i);
+  }
+
+  html += `
+          </div>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  const win = window.open("", "_blank");
+  win.document.write(html);
+  win.document.close();
+  win.focus();
+  win.print();
+}
+
+async function buildFrameBlockHTML(i) {
+  const t = frames[i];
+  const fmt = (d) => (d ? new Date(d).toLocaleTimeString("ja-JP") : "—");
+
+  let block = `<div class="frame-block">`;
+  block += `<div class="frame-title">[${i}] 型枠位置</div>`;
+
+  block += `<div class="row">`;
+  block += `<div>開始：${fmt(t.start)}</div>`;
+  block += `<div>移動：${fmt(t.move)}</div>`;
+  block += `<div>打継：${fmt(t.joint)}</div>`;
+  block += `<div>終了：${fmt(t.end)}</div>`;
+
+  if (t.move) {
+    const diff = t.joint
+      ? (new Date(t.joint) - new Date(t.move)) / 60000
+      : (new Date() - new Date(t.move)) / 60000;
+    block += `<div>打継時間：${Math.floor(diff)}分</div>`;
+  }
+  block += `</div>`;
+
+  const photos = await getPhotosByFrame(i);
+  if (photos.length > 0) {
+    photos.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    block += `<div class="photos">`;
+
+    const max = 4;
+    const show = photos.slice(0, max);
+    for (const p of show) {
+      block += `
+        <div>
+          <img src="${p.dataUrl}">
+          <div class="comment">${p.comment || ""}</div>
+        </div>
+      `;
+    }
+
+    if (photos.length > max) {
+      block += `<div class="extra">＋${photos.length - max}枚</div>`;
+    }
+
+    block += `</div>`; // .photos
+  }
+
+  block += `</div>`; // .frame-block
+  return block;
+}
+
+</script>
+
+</body>
+</html>
